@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Autograd engine, BPE tokenizer and Llama-style Transformer in plain NumPy, with gradients tested against PyTorch."
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "MIT"}
+license = "MIT"
 keywords = ["autograd", "transformer", "llama", "numpy", "bpe", "deep-learning", "education"]
 dependencies = ["numpy>=1.26"]
 
