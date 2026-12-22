@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -32,14 +33,12 @@ class BPETokenizer:
         for new_id in range(256, target_vocab_size):
             if ids.size < 2:
                 break
-            # Each adjacent pair as one integer, so counting is a single bincount.
-            keys = ids[:-1] * new_id + ids[1:]
-            counts = np.bincount(keys)
+            counts = _pair_counts(ids, new_id)
             best = int(np.max(counts))
             if best < 2:
                 break
             # Ties go to the pair that appears first in the text.
-            first = int(np.argmax(counts[keys] == best))
+            first = int(np.argmax(counts == best))
             pair = (int(ids[first]), int(ids[first + 1]))
             self.merges[pair] = new_id
             self.vocab[new_id] = self.vocab[pair[0]] + self.vocab[pair[1]]
@@ -51,13 +50,10 @@ class BPETokenizer:
             return ids.tolist()
         size = self.vocab_size
         no_merge = np.iinfo(np.int64).max
-        # ranks[a * size + b] is the id that the pair (a, b) merges into.
-        ranks = np.full(size * size, no_merge, dtype=np.int64)
-        for (a, b), new_id in self.merges.items():
-            ranks[a * size + b] = new_id
+        lookup = _merge_lookup(self.merges, size, no_merge)
 
         while ids.size >= 2:
-            candidates = ranks[ids[:-1] * size + ids[1:]]
+            candidates = lookup(ids[:-1] * size + ids[1:])
             first = int(np.argmin(candidates))
             if candidates[first] == no_merge:
                 break
@@ -85,6 +81,37 @@ class BPETokenizer:
 
 def _to_byte_ids(text: str) -> np.ndarray:
     return np.frombuffer(text.encode("utf-8"), dtype=np.uint8).astype(np.int64)
+
+
+# Above this many distinct pair keys, a dense count table costs more than sorting.
+_DENSE_LIMIT = 1 << 22
+
+
+def _pair_counts(ids: np.ndarray, vocab_size: int) -> np.ndarray:
+    """For each adjacent pair in `ids`, how often that pair occurs in total."""
+    keys = ids[:-1] * vocab_size + ids[1:]
+    if vocab_size * vocab_size <= _DENSE_LIMIT:
+        return np.bincount(keys)[keys]
+    _, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    return counts[inverse]
+
+
+def _merge_lookup(
+    merges: dict[tuple[int, int], int], size: int, missing: int
+) -> Callable[[np.ndarray], np.ndarray]:
+    """Maps pair keys `a * size + b` to their merged id, or `missing`."""
+    table = sorted((a * size + b, new_id) for (a, b), new_id in merges.items())
+    keys, ids = np.array(table, dtype=np.int64).T
+    if size * size <= _DENSE_LIMIT:
+        dense = np.full(size * size, missing, dtype=np.int64)
+        dense[keys] = ids
+        return dense.__getitem__
+
+    def search(wanted: np.ndarray) -> np.ndarray:
+        slots = np.minimum(np.searchsorted(keys, wanted), keys.size - 1)
+        return np.where(keys[slots] == wanted, ids[slots], missing)
+
+    return search
 
 
 def _replace_pair(ids: np.ndarray, pair: tuple[int, int], new_id: int) -> np.ndarray:

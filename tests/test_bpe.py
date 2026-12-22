@@ -73,8 +73,10 @@ def _reference_bpe(text, merges_wanted):
     return merges, ids
 
 
+@pytest.mark.parametrize("dense_limit", [1 << 22, 0])  # count table, then sorting
 @pytest.mark.parametrize("seed", range(5))
-def test_matches_reference_implementation(seed):
+def test_matches_reference_implementation(seed, dense_limit, monkeypatch):
+    monkeypatch.setattr("tensor_grad.bpe._DENSE_LIMIT", dense_limit)
     # A tiny alphabet produces many ties and runs of one repeated symbol.
     rng = random.Random(seed)
     text = "".join(rng.choice("aaab ") for _ in range(600))
