@@ -18,6 +18,6 @@ flowchart TB
 
 ## Key Implementation Details
 
-1. **Broadcast-Aware Reverse-Mode Autograd (`tensor_grad/tensor.py`):** Builds a dynamic topological computation graph over `np.float32` arrays, automatically reducing broadcasted dimensions (`_unbroadcast`) during backpropagation and providing fused numerically stable `cross_entropy` and `rms_norm`.
-2. **Differentiable RoPE & Incremental KV-Cache (`tensor_grad/transformer.py`):** `apply_rope` rotates even/odd dimension pairs with exact inverse rotation gradients in `_bw()`, while `KVCache` caches `(B, H, T, head_dim)` tensors per layer for exact $O(1)$-per-step decoding.
-3. **PyTorch Numerical Gradient Parity:** Verified against `torch.autograd` to `1e-5` tolerance across ops and a full multi-head RoPE + SwiGLU Transformer block.
+1. **Autograd (`tensor_grad/tensor.py`):** each operation records its parents and a vector-Jacobian product. `backward()` sorts the graph topologically without recursion, sums gradients over broadcast dimensions and accumulates them into the leaves.
+2. **RoPE and KV-cache (`tensor_grad/transformer.py`):** `apply_rope` rotates pairs of dimensions, and its gradient is the inverse rotation. `KVCache` keeps `(batch, heads, time, head_dim)` arrays per layer, so a decoding step attends to stored keys and values instead of recomputing them.
+3. **Parity tests (`tests/`):** ops, model gradients and the optimizer are compared with PyTorch.

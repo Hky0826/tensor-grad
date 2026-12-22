@@ -1,18 +1,40 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tensor-grad"
-version = "0.1.0"
-description = "Reverse-mode autograd engine, custom BPE tokenizer, and Llama-style Transformer (RoPE, RMSNorm, SwiGLU, KV-cache) built from scratch over NumPy with PyTorch parity tests."
+version = "0.2.0"
+description = "Autograd engine, BPE tokenizer and Llama-style Transformer in plain NumPy, with gradients tested against PyTorch."
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "MIT"}
+license = "MIT"
+keywords = ["autograd", "transformer", "llama", "numpy", "bpe", "deep-learning", "education"]
 dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+dev = ["pytest", "torch", "ruff", "mypy"]
 
 [project.scripts]
 tensor-grad = "tensor_grad.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/Hky0826/tensor-grad"
+
+[tool.setuptools]
+packages = ["tensor_grad"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+
+[tool.mypy]
+files = ["tensor_grad"]
+python_version = "3.10"
