@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-import itertools
 import json
-from collections import Counter
 from pathlib import Path
+
+import numpy as np
 
 
 class BPETokenizer:
-    """Byte-level Byte-Pair Encoding (BPE) tokenizer trained from scratch."""
+    """Byte-level Byte-Pair Encoding (BPE) tokenizer trained from scratch.
+
+    Ids 0-255 are raw bytes. Each learned merge adds one id, and merges are applied
+    in the order they were learned.
+    """
 
     def __init__(self) -> None:
         self.merges: dict[tuple[int, int], int] = {}
@@ -18,49 +22,55 @@ class BPETokenizer:
         return len(self.vocab)
 
     def train(self, text: str, target_vocab_size: int = 320) -> None:
+        """Learns merges until `target_vocab_size`, or until no pair occurs twice."""
         if target_vocab_size < 256:
             raise ValueError("target_vocab_size must be >= 256")
-        ids = list(text.encode("utf-8"))
+        ids = _to_byte_ids(text)
         self.merges = {}
         self.vocab = {i: bytes([i]) for i in range(256)}
 
-        num_merges = target_vocab_size - 256
-        for i in range(num_merges):
-            if len(ids) < 2:
+        for new_id in range(256, target_vocab_size):
+            if ids.size < 2:
                 break
-            counts = Counter(itertools.pairwise(ids))
-            if not counts:
+            # Each adjacent pair as one integer, so counting is a single bincount.
+            keys = ids[:-1] * new_id + ids[1:]
+            counts = np.bincount(keys)
+            best = int(np.max(counts))
+            if best < 2:
                 break
-            pair, freq = counts.most_common(1)[0]
-            if freq < 2:
-                break
-            new_id = 256 + i
+            # Ties go to the pair that appears first in the text.
+            first = int(np.argmax(counts[keys] == best))
+            pair = (int(ids[first]), int(ids[first + 1]))
             self.merges[pair] = new_id
             self.vocab[new_id] = self.vocab[pair[0]] + self.vocab[pair[1]]
             ids = _replace_pair(ids, pair, new_id)
 
     def encode(self, text: str) -> list[int]:
-        ids = list(text.encode("utf-8"))
-        while len(ids) >= 2:
-            pairs = set(itertools.pairwise(ids))
-            best_pair = min(
-                (p for p in pairs if p in self.merges),
-                key=lambda p: self.merges[p],
-                default=None,
-            )
-            if best_pair is None:
+        ids = _to_byte_ids(text)
+        if not self.merges:
+            return ids.tolist()
+        size = self.vocab_size
+        no_merge = np.iinfo(np.int64).max
+        # ranks[a * size + b] is the id that the pair (a, b) merges into.
+        ranks = np.full(size * size, no_merge, dtype=np.int64)
+        for (a, b), new_id in self.merges.items():
+            ranks[a * size + b] = new_id
+
+        while ids.size >= 2:
+            candidates = ranks[ids[:-1] * size + ids[1:]]
+            first = int(np.argmin(candidates))
+            if candidates[first] == no_merge:
                 break
-            ids = _replace_pair(ids, best_pair, self.merges[best_pair])
-        return ids
+            pair = (int(ids[first]), int(ids[first + 1]))
+            ids = _replace_pair(ids, pair, int(candidates[first]))
+        return ids.tolist()
 
     def decode(self, ids: list[int]) -> str:
         raw = b"".join(self.vocab[i] for i in ids)
         return raw.decode("utf-8", errors="replace")
 
     def save(self, path: str | Path) -> None:
-        data = {
-            "merges": [[a, b, new_id] for (a, b), new_id in self.merges.items()]
-        }
+        data = {"merges": [[a, b, new_id] for (a, b), new_id in self.merges.items()]}
         Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
 
     @classmethod
@@ -73,15 +83,18 @@ class BPETokenizer:
         return tok
 
 
-def _replace_pair(ids: list[int], pair: tuple[int, int], new_id: int) -> list[int]:
-    out: list[int] = []
-    i = 0
-    n = len(ids)
-    while i < n:
-        if i + 1 < n and ids[i] == pair[0] and ids[i + 1] == pair[1]:
-            out.append(new_id)
-            i += 2
-        else:
-            out.append(ids[i])
-            i += 1
-    return out
+def _to_byte_ids(text: str) -> np.ndarray:
+    return np.frombuffer(text.encode("utf-8"), dtype=np.uint8).astype(np.int64)
+
+
+def _replace_pair(ids: np.ndarray, pair: tuple[int, int], new_id: int) -> np.ndarray:
+    """Replaces non-overlapping occurrences of `pair`, scanning left to right."""
+    starts = np.flatnonzero((ids[:-1] == pair[0]) & (ids[1:] == pair[1]))
+    if pair[0] == pair[1] and starts.size:
+        # In a run such as "aaaa" matches overlap; keep every other one within each run.
+        new_run = np.concatenate(([True], np.diff(starts) != 1))
+        run_start = starts[new_run][np.cumsum(new_run) - 1]
+        starts = starts[(starts - run_start) % 2 == 0]
+    out = ids.copy()
+    out[starts] = new_id
+    return np.delete(out, starts + 1)

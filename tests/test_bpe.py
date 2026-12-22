@@ -1,3 +1,6 @@
+import random
+from collections import Counter
+
 import pytest
 
 from tensor_grad import BPETokenizer
@@ -43,3 +46,41 @@ def test_cli_train_then_generate(tmp_path, capsys):
 def test_cli_reports_errors_without_a_traceback(tmp_path, capsys):
     assert main(["generate", str(tmp_path / "missing.npz"), "--prompt", "hi"]) == 1
     assert "error:" in capsys.readouterr().err
+
+
+def _reference_bpe(text, merges_wanted):
+    """Slow, obviously-correct BPE used to check the vectorised implementation."""
+
+    def replace(ids, pair, new_id):
+        out, i = [], 0
+        while i < len(ids):
+            if tuple(ids[i : i + 2]) == pair:
+                out.append(new_id)
+                i += 2
+            else:
+                out.append(ids[i])
+                i += 1
+        return out
+
+    ids, merges = list(text.encode("utf-8")), {}
+    for new_id in range(256, 256 + merges_wanted):
+        counts = Counter(zip(ids, ids[1:]))  # noqa: B905
+        if not counts or counts.most_common(1)[0][1] < 2:
+            break
+        pair = counts.most_common(1)[0][0]
+        merges[pair] = new_id
+        ids = replace(ids, pair, new_id)
+    return merges, ids
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_matches_reference_implementation(seed):
+    # A tiny alphabet produces many ties and runs of one repeated symbol.
+    rng = random.Random(seed)
+    text = "".join(rng.choice("aaab ") for _ in range(600))
+    merges, ids = _reference_bpe(text, 40)
+    tok = BPETokenizer()
+    tok.train(text, target_vocab_size=296)
+    assert tok.merges == merges
+    assert tok.encode(text) == ids
+    assert tok.decode(ids) == text

@@ -27,4 +27,5 @@ jobs:
       - run: ruff check .
       - run: mypy
       - run: pytest -v
+      - run: python examples/autograd_basics.py
       - run: tensor-grad demo --steps 30
