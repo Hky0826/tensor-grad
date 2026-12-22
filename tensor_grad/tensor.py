@@ -1,15 +1,28 @@
+"""Reverse-mode automatic differentiation over NumPy float32 arrays.
+
+Each differentiable op computes its forward value and hands ``_make`` a closure that
+maps the output gradient to one gradient per parent. ``Tensor.backward`` walks the graph
+in reverse topological order, so adding an op is just a forward expression plus its
+vector-Jacobian product.
+"""
+
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from typing import Callable, Iterator
+from typing import Any
 
 import numpy as np
 
 _GRAD_ENABLED = True
 
+# Maps the gradient of an op's output to the gradient of each parent (None = not needed).
+BackwardFn = Callable[[np.ndarray], Sequence["np.ndarray | None"]]
+
 
 @contextmanager
 def no_grad() -> Iterator[None]:
+    """Disables graph construction, for inference and parameter updates."""
     global _GRAD_ENABLED
     prev = _GRAD_ENABLED
     _GRAD_ENABLED = False
@@ -26,28 +39,44 @@ def _unbroadcast(grad: np.ndarray, target_shape: tuple[int, ...]) -> np.ndarray:
     for axis, dim in enumerate(target_shape):
         if dim == 1 and grad.shape[axis] != 1:
             grad = grad.sum(axis=axis, keepdims=True)
-    return grad.astype(np.float32, copy=False)
+    return np.asarray(grad, dtype=np.float32)
+
+
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -40.0, 40.0)))
 
 
 class Tensor:
-    """Reverse-mode automatic differentiation Tensor backed by NumPy float32 arrays."""
+    """A NumPy float32 array that records the operations applied to it."""
 
-    def __init__(
-        self,
-        data: np.ndarray | list | float | int,
-        requires_grad: bool = False,
-        _children: tuple[Tensor, ...] = (),
-        _op: str = "",
-    ) -> None:
-        arr = np.asarray(data, dtype=np.float32)
-        self.data: np.ndarray = arr
-        self.requires_grad: bool = bool(requires_grad and _GRAD_ENABLED)
-        self.grad: np.ndarray | None = (
-            np.zeros_like(arr, dtype=np.float32) if self.requires_grad else None
-        )
-        self._backward: Callable[[], None] = lambda: None
-        self._prev: set[Tensor] = set(_children) if self.requires_grad else set()
-        self._op: str = _op
+    # Makes `ndarray <op> Tensor` defer to the reflected Tensor method
+    # instead of NumPy building an object array.
+    __array_ufunc__ = None
+
+    def __init__(self, data: np.ndarray | list | float, requires_grad: bool = False) -> None:
+        self.data: np.ndarray = np.asarray(data, dtype=np.float32)
+        self.requires_grad: bool = bool(requires_grad)
+        self.grad: np.ndarray | None = np.zeros_like(self.data) if self.requires_grad else None
+        self._parents: tuple[Tensor, ...] = ()
+        self._backward: BackwardFn | None = None
+        self._op: str = ""
+
+    @classmethod
+    def _make(
+        cls, data: np.ndarray, parents: tuple[Tensor, ...], backward: BackwardFn, op: str
+    ) -> Tensor:
+        out = cls(data)
+        out._op = op
+        if _GRAD_ENABLED and any(p.requires_grad for p in parents):
+            out.requires_grad = True
+            out.grad = np.zeros_like(out.data)
+            out._parents = parents
+            out._backward = backward
+        return out
+
+    def __repr__(self) -> str:
+        op = f", op={self._op!r}" if self._op else ""
+        return f"Tensor(shape={self.shape}, requires_grad={self.requires_grad}{op})"
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -57,256 +86,262 @@ class Tensor:
     def ndim(self) -> int:
         return self.data.ndim
 
+    def item(self) -> float:
+        return float(self.data.item())
+
     def zero_grad(self) -> None:
         if self.requires_grad:
-            self.grad = np.zeros_like(self.data, dtype=np.float32)
+            self.grad = np.zeros_like(self.data)
 
     def _accumulate_grad(self, g: np.ndarray) -> None:
-        if not self.requires_grad:
-            return
         reduced = _unbroadcast(g, self.data.shape)
-        if self.grad is None:
-            self.grad = reduced.copy()
-        else:
-            self.grad = self.grad + reduced
+        self.grad = reduced.copy() if self.grad is None else self.grad + reduced
+
+    def _topological_order(self) -> list[Tensor]:
+        # Iterative, so long chains of ops do not hit Python's recursion limit.
+        order: list[Tensor] = []
+        visited: set[int] = set()
+        stack: list[tuple[Tensor, bool]] = [(self, False)]
+        while stack:
+            node, parents_done = stack.pop()
+            if parents_done:
+                order.append(node)
+            elif id(node) not in visited:
+                visited.add(id(node))
+                stack.append((node, True))
+                stack.extend((p, False) for p in node._parents if p.requires_grad)
+        return order
 
     def backward(self, grad: np.ndarray | None = None) -> None:
+        """Accumulates d(self)/d(leaf) into every leaf's `.grad`.
+
+        As in PyTorch, leaf gradients add up across calls until `zero_grad()`.
+        `grad` is the upstream gradient and defaults to ones.
+        """
         if not self.requires_grad:
             raise RuntimeError("Cannot call backward() on a Tensor with requires_grad=False")
-        topo: list[Tensor] = []
-        visited: set[int] = set()
+        seed = np.ones_like(self.data) if grad is None else np.asarray(grad, dtype=np.float32)
+        if seed.shape != self.data.shape:
+            raise ValueError(f"grad shape {seed.shape} does not match tensor shape {self.shape}")
 
-        def build(v: Tensor) -> None:
-            vid = id(v)
-            if vid not in visited:
-                visited.add(vid)
-                for child in v._prev:
-                    build(child)
-                topo.append(v)
+        order = self._topological_order()
+        # Intermediate gradients belong to one backward pass only.
+        for node in order:
+            if node._backward is not None:
+                node.grad = np.zeros_like(node.data)
+        self._accumulate_grad(seed)
 
-        build(self)
-        self.grad = (
-            np.ones_like(self.data, dtype=np.float32)
-            if grad is None
-            else np.asarray(grad, dtype=np.float32)
-        )
-        for node in reversed(topo):
-            node._backward()
+        for node in reversed(order):
+            if node._backward is None or node.grad is None:
+                continue
+            for parent, g in zip(node._parents, node._backward(node.grad), strict=True):
+                if g is not None and parent.requires_grad:
+                    parent._accumulate_grad(g)
 
-    def __add__(self, other: Tensor | float | int) -> Tensor:
-        other_t = other if isinstance(other, Tensor) else Tensor(other)
-        req = self.requires_grad or other_t.requires_grad
-        out = Tensor(self.data + other_t.data, requires_grad=req, _children=(self, other_t), _op="add")
+    # ----- arithmetic -----
 
-        def _bw() -> None:
-            if out.grad is None:
-                return
-            self._accumulate_grad(out.grad)
-            other_t._accumulate_grad(out.grad)
+    def __add__(self, other: Tensor | np.ndarray | float) -> Tensor:
+        other = _as_tensor(other)
+        return Tensor._make(self.data + other.data, (self, other), lambda g: (g, g), "add")
 
-        out._backward = _bw
-        return out
-
-    def __radd__(self, other: float | int) -> Tensor:
-        return self.__add__(other)
+    __radd__ = __add__
 
     def __neg__(self) -> Tensor:
         return self * -1.0
 
-    def __sub__(self, other: Tensor | float | int) -> Tensor:
-        return self + (-other if isinstance(other, Tensor) else -float(other))
+    def __sub__(self, other: Tensor | np.ndarray | float) -> Tensor:
+        return self + (-_as_tensor(other))
 
-    def __rsub__(self, other: float | int) -> Tensor:
+    def __rsub__(self, other: np.ndarray | float) -> Tensor:
         return (-self) + other
 
-    def __mul__(self, other: Tensor | float | int) -> Tensor:
-        other_t = other if isinstance(other, Tensor) else Tensor(other)
-        req = self.requires_grad or other_t.requires_grad
-        out = Tensor(self.data * other_t.data, requires_grad=req, _children=(self, other_t), _op="mul")
+    def __mul__(self, other: Tensor | np.ndarray | float) -> Tensor:
+        other = _as_tensor(other)
+        a, b = self.data, other.data
+        return Tensor._make(a * b, (self, other), lambda g: (g * b, g * a), "mul")
 
-        def _bw() -> None:
-            if out.grad is None:
-                return
-            self._accumulate_grad(out.grad * other_t.data)
-            other_t._accumulate_grad(out.grad * self.data)
+    __rmul__ = __mul__
 
-        out._backward = _bw
-        return out
+    def __truediv__(self, other: Tensor | np.ndarray | float) -> Tensor:
+        other = _as_tensor(other)
+        a, b = self.data, other.data
+        return Tensor._make(a / b, (self, other), lambda g: (g / b, -g * a / (b * b)), "div")
 
-    def __rmul__(self, other: float | int) -> Tensor:
-        return self.__mul__(other)
+    def __rtruediv__(self, other: np.ndarray | float) -> Tensor:
+        return _as_tensor(other) / self
 
-    def __truediv__(self, other: Tensor | float | int) -> Tensor:
-        other_t = other if isinstance(other, Tensor) else Tensor(other)
-        req = self.requires_grad or other_t.requires_grad
-        out = Tensor(self.data / other_t.data, requires_grad=req, _children=(self, other_t), _op="div")
+    def __pow__(self, exponent: float) -> Tensor:
+        x = self.data
+        p = float(exponent)
 
-        def _bw() -> None:
-            if out.grad is None:
-                return
-            self._accumulate_grad(out.grad / other_t.data)
-            other_t._accumulate_grad(-out.grad * self.data / (other_t.data ** 2))
+        def backward(g: np.ndarray) -> tuple[np.ndarray]:
+            return (np.zeros_like(x) if p == 0.0 else g * p * x ** (p - 1.0),)
 
-        out._backward = _bw
-        return out
+        return Tensor._make(x**p, (self,), backward, "pow")
 
     def __matmul__(self, other: Tensor) -> Tensor:
-        req = self.requires_grad or other.requires_grad
-        out = Tensor(self.data @ other.data, requires_grad=req, _children=(self, other), _op="matmul")
+        other = _as_tensor(other)
+        if self.ndim == 1 or other.ndim == 1:
+            # NumPy semantics: a 1-D operand gains a unit axis which is dropped afterwards.
+            lhs = self.reshape(1, -1) if self.ndim == 1 else self
+            rhs = other.reshape(-1, 1) if other.ndim == 1 else other
+            out = lhs @ rhs
+            shape = list(out.shape)
+            if other.ndim == 1:
+                del shape[-1]
+            if self.ndim == 1:
+                del shape[-1 if other.ndim == 1 else -2]
+            return out.reshape(tuple(shape))
 
-        def _bw() -> None:
-            if out.grad is None:
-                return
-            if self.requires_grad:
-                self._accumulate_grad(out.grad @ np.swapaxes(other.data, -1, -2))
-            if other.requires_grad:
-                other._accumulate_grad(np.swapaxes(self.data, -1, -2) @ out.grad)
+        a, b = self.data, other.data
 
-        out._backward = _bw
-        return out
+        def backward(g: np.ndarray) -> list[np.ndarray | None]:
+            ga = g @ np.swapaxes(b, -1, -2) if self.requires_grad else None
+            gb = np.swapaxes(a, -1, -2) @ g if other.requires_grad else None
+            return [ga, gb]
 
-    def reshape(self, *shape: int) -> Tensor:
-        if len(shape) == 1 and isinstance(shape[0], tuple):
-            shape = shape[0]
-        orig_shape = self.data.shape
-        out = Tensor(self.data.reshape(*shape), requires_grad=self.requires_grad, _children=(self,), _op="reshape")
+        return Tensor._make(a @ b, (self, other), backward, "matmul")
 
-        def _bw() -> None:
-            if out.grad is not None:
-                self._accumulate_grad(out.grad.reshape(orig_shape))
+    def __rmatmul__(self, other: np.ndarray) -> Tensor:
+        return _as_tensor(other) @ self
 
-        out._backward = _bw
-        return out
+    # ----- shape -----
+
+    def reshape(self, *shape: int | tuple[int, ...]) -> Tensor:
+        if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+            shape = tuple(shape[0])
+        orig = self.shape
+        return Tensor._make(
+            self.data.reshape(shape), (self,), lambda g: (g.reshape(orig),), "reshape"
+        )
 
     def transpose(self, *axes: int) -> Tensor:
-        inv_axes = np.argsort(axes)
-        out = Tensor(
+        if len(axes) == 1 and isinstance(axes[0], (tuple, list)):
+            axes = tuple(axes[0])
+        axes = axes or tuple(reversed(range(self.ndim)))
+        inverse = np.argsort([a % self.ndim for a in axes])
+        return Tensor._make(
             np.transpose(self.data, axes),
-            requires_grad=self.requires_grad,
-            _children=(self,),
-            _op="transpose",
+            (self,),
+            lambda g: (np.transpose(g, inverse),),
+            "transpose",
         )
 
-        def _bw() -> None:
-            if out.grad is not None:
-                self._accumulate_grad(np.transpose(out.grad, inv_axes))
+    def __getitem__(self, key: Any) -> Tensor:
+        def backward(g: np.ndarray) -> tuple[np.ndarray]:
+            full = np.zeros_like(self.data)
+            # add.at, not `+=`: integer-array indices may repeat.
+            np.add.at(full, key, g)
+            return (full,)
 
-        out._backward = _bw
-        return out
+        return Tensor._make(self.data[key], (self,), backward, "getitem")
+
+    # ----- reductions -----
 
     def sum(self, axis: int | tuple[int, ...] | None = None, keepdims: bool = False) -> Tensor:
-        out = Tensor(
-            self.data.sum(axis=axis, keepdims=keepdims),
-            requires_grad=self.requires_grad,
-            _children=(self,),
-            _op="sum",
-        )
+        shape = self.shape
 
-        def _bw() -> None:
-            if out.grad is None:
-                return
-            g = out.grad
-            if not keepdims and axis is not None:
-                axes = (axis,) if isinstance(axis, int) else axis
-                for ax in sorted(a if a >= 0 else self.data.ndim + a for a in axes):
-                    g = np.expand_dims(g, axis=ax)
-            self._accumulate_grad(np.broadcast_to(g, self.data.shape).astype(np.float32))
+        def backward(g: np.ndarray) -> tuple[np.ndarray]:
+            if axis is not None and not keepdims:
+                g = np.expand_dims(g, axis=axis)
+            return (np.broadcast_to(g, shape),)
 
-        out._backward = _bw
-        return out
+        total = np.sum(self.data, axis=axis, keepdims=keepdims)  # type: ignore[call-overload]
+        return Tensor._make(total, (self,), backward, "sum")
 
     def mean(self, axis: int | tuple[int, ...] | None = None, keepdims: bool = False) -> Tensor:
-        denom = self.data.size if axis is None else (
-            self.data.shape[axis] if isinstance(axis, int) else int(np.prod([self.data.shape[a] for a in axis]))
-        )
-        return self.sum(axis=axis, keepdims=keepdims) * (1.0 / float(denom))
+        if axis is None:
+            count = self.data.size
+        else:
+            axes = (axis,) if isinstance(axis, int) else axis
+            count = int(np.prod([self.shape[a] for a in axes]))
+        return self.sum(axis=axis, keepdims=keepdims) * (1.0 / count)
+
+    # ----- elementwise -----
+
+    def exp(self) -> Tensor:
+        y = np.exp(self.data)
+        return Tensor._make(y, (self,), lambda g: (g * y,), "exp")
+
+    def log(self) -> Tensor:
+        x = self.data
+        return Tensor._make(np.log(x), (self,), lambda g: (g / x,), "log")
+
+    def relu(self) -> Tensor:
+        positive = self.data > 0
+        return Tensor._make(self.data * positive, (self,), lambda g: (g * positive,), "relu")
+
+    def tanh(self) -> Tensor:
+        y = np.tanh(self.data)
+        return Tensor._make(y, (self,), lambda g: (g * (1.0 - y * y),), "tanh")
+
+    def sigmoid(self) -> Tensor:
+        y = _sigmoid(self.data)
+        return Tensor._make(y, (self,), lambda g: (g * y * (1.0 - y),), "sigmoid")
 
     def silu(self) -> Tensor:
-        sig = 1.0 / (1.0 + np.exp(-np.clip(self.data, -40.0, 40.0)))
-        out = Tensor(self.data * sig, requires_grad=self.requires_grad, _children=(self,), _op="silu")
+        x = self.data
+        sig = _sigmoid(x)
+        return Tensor._make(x * sig, (self,), lambda g: (g * sig * (1.0 + x * (1.0 - sig)),), "silu")
 
-        def _bw() -> None:
-            if out.grad is not None:
-                grad_silu = sig * (1.0 + self.data * (1.0 - sig))
-                self._accumulate_grad(out.grad * grad_silu)
-
-        out._backward = _bw
-        return out
+    # ----- normalisation -----
 
     def softmax(self, axis: int = -1) -> Tensor:
         shifted = self.data - np.max(self.data, axis=axis, keepdims=True)
         exps = np.exp(shifted)
         probs = exps / np.sum(exps, axis=axis, keepdims=True)
-        out = Tensor(probs, requires_grad=self.requires_grad, _children=(self,), _op="softmax")
 
-        def _bw() -> None:
-            if out.grad is None:
-                return
-            dot = np.sum(out.grad * probs, axis=axis, keepdims=True)
-            self._accumulate_grad(probs * (out.grad - dot))
+        def backward(g: np.ndarray) -> tuple[np.ndarray]:
+            return (probs * (g - np.sum(g * probs, axis=axis, keepdims=True)),)
 
-        out._backward = _bw
-        return out
+        return Tensor._make(probs, (self,), backward, "softmax")
 
     def rms_norm(self, weight: Tensor, eps: float = 1e-6) -> Tensor:
-        ms = np.mean(self.data * self.data, axis=-1, keepdims=True)
-        inv_rms = 1.0 / np.sqrt(ms + eps)
+        """Fused RMSNorm over the last axis: `x / sqrt(mean(x^2) + eps) * weight`."""
+        inv_rms = 1.0 / np.sqrt(np.mean(self.data * self.data, axis=-1, keepdims=True) + eps)
         x_norm = self.data * inv_rms
-        out_data = x_norm * weight.data
-        req = self.requires_grad or weight.requires_grad
-        out = Tensor(out_data, requires_grad=req, _children=(self, weight), _op="rms_norm")
+        w = weight.data
 
-        def _bw() -> None:
-            if out.grad is None:
-                return
-            if weight.requires_grad:
-                weight._accumulate_grad(out.grad * x_norm)
+        def backward(g: np.ndarray) -> list[np.ndarray | None]:
+            gx = None
             if self.requires_grad:
-                dx_norm = out.grad * weight.data
-                d_mean = np.mean(dx_norm * x_norm, axis=-1, keepdims=True)
-                dx = inv_rms * (dx_norm - x_norm * d_mean)
-                self._accumulate_grad(dx)
+                gn = g * w
+                gx = inv_rms * (gn - x_norm * np.mean(gn * x_norm, axis=-1, keepdims=True))
+            gw = g * x_norm if weight.requires_grad else None
+            return [gx, gw]
 
-        out._backward = _bw
-        return out
+        return Tensor._make(x_norm * w, (self, weight), backward, "rms_norm")
+
+
+def _as_tensor(value: Tensor | np.ndarray | float) -> Tensor:
+    return value if isinstance(value, Tensor) else Tensor(value)
 
 
 def embedding(table: Tensor, indices: np.ndarray) -> Tensor:
-    idx = np.asarray(indices, dtype=np.int64)
-    out = Tensor(table.data[idx], requires_grad=table.requires_grad, _children=(table,), _op="embedding")
-
-    def _bw() -> None:
-        if out.grad is None or not table.requires_grad:
-            return
-        g_table = np.zeros_like(table.data, dtype=np.float32)
-        np.add.at(g_table, idx, out.grad)
-        table._accumulate_grad(g_table)
-
-    out._backward = _bw
-    return out
+    """Row lookup `table[indices]`; repeated indices accumulate their gradients."""
+    return table[np.asarray(indices, dtype=np.int64)]
 
 
 def cross_entropy(logits: Tensor, targets: np.ndarray) -> Tensor:
-    """Fused numerically stable cross-entropy over (..., vocab_size) logits and integer targets."""
-    flat_logits = logits.data.reshape(-1, logits.data.shape[-1])
+    """Fused, numerically stable mean cross-entropy of (..., vocab) logits and integer targets."""
+    vocab = logits.shape[-1]
+    flat_logits = logits.data.reshape(-1, vocab)
     flat_targets = np.asarray(targets, dtype=np.int64).reshape(-1)
     n = flat_targets.shape[0]
+    if n != flat_logits.shape[0]:
+        raise ValueError(f"expected {flat_logits.shape[0]} targets, got {n}")
+    if n and (flat_targets.min() < 0 or flat_targets.max() >= vocab):
+        raise ValueError(f"targets must be in [0, {vocab})")
 
     shifted = flat_logits - np.max(flat_logits, axis=-1, keepdims=True)
-    log_sum_exp = np.log(np.sum(np.exp(shifted), axis=-1, keepdims=True))
-    log_probs = shifted - log_sum_exp
-    probs = np.exp(log_probs)
-    loss_val = -np.mean(log_probs[np.arange(n), flat_targets])
+    log_probs = shifted - np.log(np.sum(np.exp(shifted), axis=-1, keepdims=True))
+    rows = np.arange(n)
+    loss = -np.mean(log_probs[rows, flat_targets])
 
-    out = Tensor(loss_val, requires_grad=logits.requires_grad, _children=(logits,), _op="cross_entropy")
+    def backward(g: np.ndarray) -> tuple[np.ndarray]:
+        grad = np.exp(log_probs)
+        grad[rows, flat_targets] -= 1.0
+        grad *= float(g) / n
+        return (grad.reshape(logits.shape),)
 
-    def _bw() -> None:
-        if out.grad is None or not logits.requires_grad:
-            return
-        grad_flat = probs.copy()
-        grad_flat[np.arange(n), flat_targets] -= 1.0
-        grad_flat *= float(out.grad) / float(n)
-        logits._accumulate_grad(grad_flat.reshape(logits.data.shape))
-
-    out._backward = _bw
-    return out
+    return Tensor._make(loss, (logits,), backward, "cross_entropy")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import json
 from collections import Counter
 from pathlib import Path
@@ -27,7 +28,7 @@ class BPETokenizer:
         for i in range(num_merges):
             if len(ids) < 2:
                 break
-            counts = Counter(zip(ids, ids[1:]))
+            counts = Counter(itertools.pairwise(ids))
             if not counts:
                 break
             pair, freq = counts.most_common(1)[0]
@@ -41,7 +42,7 @@ class BPETokenizer:
     def encode(self, text: str) -> list[int]:
         ids = list(text.encode("utf-8"))
         while len(ids) >= 2:
-            pairs = set(zip(ids, ids[1:]))
+            pairs = set(itertools.pairwise(ids))
             best_pair = min(
                 (p for p in pairs if p in self.merges),
                 key=lambda p: self.merges[p],

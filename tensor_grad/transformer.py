@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -17,6 +20,12 @@ class TransformerConfig:
     d_ff: int = 128
     max_seq_len: int = 128
     rope_theta: float = 10000.0
+
+    def __post_init__(self) -> None:
+        if self.d_model % self.n_heads:
+            raise ValueError("d_model must be divisible by n_heads")
+        if (self.d_model // self.n_heads) % 2:
+            raise ValueError("head size (d_model // n_heads) must be even for RoPE")
 
 
 def precompute_rope_freqs(
@@ -36,7 +45,7 @@ def apply_rope(
     Differentiable Rotary Position Embedding on shape (B, H, T, head_dim).
     Rotates pairs (x[..., 0::2], x[..., 1::2]).
     """
-    _, _, t, hd = x.shape
+    t = x.shape[2]
     c = cos[offset : offset + t][None, None, :, :]  # (1, 1, T, hd/2)
     s = sin[offset : offset + t][None, None, :, :]
 
@@ -46,24 +55,25 @@ def apply_rope(
     out_data[..., 0::2] = x_even * c - x_odd * s
     out_data[..., 1::2] = x_even * s + x_odd * c
 
-    out = Tensor(out_data, requires_grad=x.requires_grad, _children=(x,), _op="rope")
-
-    def _bw() -> None:
-        if out.grad is None or not x.requires_grad:
-            return
-        g_even = out.grad[..., 0::2]
-        g_odd = out.grad[..., 1::2]
-        gx = np.empty_like(x.data)
+    def backward(g: np.ndarray) -> tuple[np.ndarray]:
+        # A rotation is orthogonal, so its vector-Jacobian product is the inverse rotation.
+        g_even = g[..., 0::2]
+        g_odd = g[..., 1::2]
+        gx = np.empty_like(g)
         gx[..., 0::2] = g_even * c + g_odd * s
         gx[..., 1::2] = -g_even * s + g_odd * c
-        x._accumulate_grad(gx)
+        return (gx,)
 
-    out._backward = _bw
-    return out
+    return Tensor._make(out_data, (x,), backward, "rope")
 
 
 class KVCache:
-    """Per-layer key/value cache enabling O(1)-per-token incremental decoding."""
+    """Per-layer key/value cache for incremental decoding.
+
+    Each new token attends to the cached keys and values instead of recomputing them,
+    so a step costs O(T) in the current length T rather than O(T^2).
+    Inference only: cached entries carry no gradient.
+    """
 
     def __init__(self, n_layers: int) -> None:
         self.keys: list[np.ndarray | None] = [None] * n_layers
@@ -79,13 +89,12 @@ class KVCache:
         return 0 if kl is None else int(kl.shape[2])
 
     def update(self, layer_idx: int, k: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        if self.keys[layer_idx] is None:
-            self.keys[layer_idx] = k
-            self.values[layer_idx] = v
-        else:
-            self.keys[layer_idx] = np.concatenate([self.keys[layer_idx], k], axis=2)
-            self.values[layer_idx] = np.concatenate([self.values[layer_idx], v], axis=2)
-        return self.keys[layer_idx], self.values[layer_idx]
+        past_k, past_v = self.keys[layer_idx], self.values[layer_idx]
+        if past_k is not None and past_v is not None:
+            k = np.concatenate([past_k, k], axis=2)
+            v = np.concatenate([past_v, v], axis=2)
+        self.keys[layer_idx], self.values[layer_idx] = k, v
+        return k, v
 
 
 def _init_weight(rng: np.random.Generator, shape: tuple[int, ...], std: float) -> Tensor:
@@ -206,27 +215,83 @@ class MiniLlama:
             p.zero_grad()
 
     def forward(self, token_ids: np.ndarray, kv_cache: KVCache | None = None) -> Tensor:
+        """Returns (batch, time, vocab) logits for (batch, time) token ids."""
+        past = kv_cache.seq_len if kv_cache is not None else 0
+        total = past + token_ids.shape[1]
+        if total > self.cfg.max_seq_len:
+            raise ValueError(
+                f"sequence length {total} exceeds max_seq_len {self.cfg.max_seq_len}"
+            )
         x = embedding(self.tok_emb, token_ids)
         for blk in self.blocks:
             x = blk.forward(x, self.cos, self.sin, kv_cache=kv_cache)
         return x.rms_norm(self.final_norm_w) @ self.lm_head
 
-    def generate(self, prompt_ids: list[int], max_new_tokens: int) -> list[int]:
+    def generate(
+        self,
+        prompt_ids: list[int],
+        max_new_tokens: int,
+        temperature: float = 0.0,
+        top_k: int | None = None,
+        seed: int | None = None,
+    ) -> list[int]:
+        """Returns the prompt followed by up to `max_new_tokens` generated ids.
+
+        `temperature=0` picks the most likely token; higher values sample, optionally
+        from only the `top_k` most likely. Generation stops early at `max_seq_len`.
+        """
+        if not prompt_ids:
+            raise ValueError("prompt_ids must not be empty")
+        if temperature < 0:
+            raise ValueError("temperature must be >= 0")
+        if top_k is not None and top_k < 1:
+            raise ValueError("top_k must be >= 1")
+        rng = np.random.default_rng(seed)
         out = list(prompt_ids)
+        step_input = out
         with no_grad():
             cache = KVCache(self.cfg.n_layers)
-            # Prefill prompt
-            logits = self.forward(np.array([out], dtype=np.int64), kv_cache=cache)
-            next_tok = int(np.argmax(logits.data[0, -1]))
-            out.append(next_tok)
-            # Decode one token per step using KV cache
-            for _ in range(max_new_tokens - 1):
-                if cache.seq_len >= self.cfg.max_seq_len:
+            for _ in range(max_new_tokens):
+                if cache.seq_len + len(step_input) > self.cfg.max_seq_len:
+                    if cache.seq_len == 0:
+                        raise ValueError("prompt is longer than max_seq_len")
                     break
-                logits = self.forward(np.array([[next_tok]], dtype=np.int64), kv_cache=cache)
-                next_tok = int(np.argmax(logits.data[0, -1]))
+                logits = self.forward(np.array([step_input], dtype=np.int64), kv_cache=cache)
+                next_tok = _sample(logits.data[0, -1], temperature, top_k, rng)
                 out.append(next_tok)
+                step_input = [next_tok]
         return out
+
+    def save(self, path: str | Path) -> None:
+        """Writes the config and weights to a `.npz` file."""
+        arrays: dict[str, Any] = {f"p{i}": p.data for i, p in enumerate(self.parameters())}
+        config = np.array(json.dumps(asdict(self.cfg)))
+        with open(path, "wb") as f:
+            np.savez(f, config=config, **arrays)
+
+    @classmethod
+    def load(cls, path: str | Path) -> MiniLlama:
+        with np.load(path, allow_pickle=False) as data:
+            model = cls(TransformerConfig(**json.loads(str(data["config"]))))
+            for i, p in enumerate(model.parameters()):
+                weights = data[f"p{i}"]
+                if weights.shape != p.shape:
+                    raise ValueError(f"parameter {i}: expected {p.shape}, got {weights.shape}")
+                p.data[...] = weights
+        return model
+
+
+def _sample(
+    logits: np.ndarray, temperature: float, top_k: int | None, rng: np.random.Generator
+) -> int:
+    if temperature == 0.0:
+        return int(np.argmax(logits))
+    scaled = logits.astype(np.float64) / temperature
+    if top_k is not None and top_k < scaled.size:
+        kth = np.partition(scaled, -top_k)[-top_k]
+        scaled = np.where(scaled >= kth, scaled, -np.inf)
+    probs = np.exp(scaled - np.max(scaled))
+    return int(rng.choice(scaled.size, p=probs / probs.sum()))
 
 
 class AdamW:
