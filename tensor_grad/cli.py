@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from tensor_grad.bpe import BPETokenizer
+from tensor_grad.pretrained import PretrainedTokenizer, download, load_llama
 from tensor_grad.tensor import cross_entropy
 from tensor_grad.transformer import AdamW, MiniLlama, TransformerConfig
 
@@ -107,18 +108,45 @@ def run_train(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_download(args: argparse.Namespace) -> int:
+    folder = Path(args.out or args.repo.rsplit("/", 1)[-1])
+    for name in download(args.repo, folder):
+        print(f"Fetching {name}", flush=True)
+    print(f"Saved to {folder}. Try: tensor-grad generate {folder} --prompt \"Once upon a time\"")
+    return 0
+
+
 def run_generate(args: argparse.Namespace) -> int:
     path = Path(args.model)
-    model = MiniLlama.load(path)
-    tok = BPETokenizer.load(_tokenizer_path(path))
-    ids = model.generate(
-        tok.encode(args.prompt),
+    tok: BPETokenizer | PretrainedTokenizer
+    stop_ids: set[int] = set()
+    if path.is_dir():
+        model = load_llama(path)
+        tok = PretrainedTokenizer.load(path / "tokenizer.json")
+        # Base models are trained on documents separated by a special token.
+        stop_ids = set(tok.special.values())
+    else:
+        model = MiniLlama.load(path)
+        tok = BPETokenizer.load(_tokenizer_path(path))
+
+    ids = tok.encode(args.prompt)
+    printed = tok.decode(ids)
+    print(printed, end="", flush=True)
+    for token in model.stream(
+        ids,
         max_new_tokens=args.max_new_tokens,
         temperature=args.temperature,
         top_k=args.top_k,
         seed=args.seed,
-    )
-    print(tok.decode(ids))
+        stop_ids=stop_ids,
+    ):
+        ids.append(token)
+        text = tok.decode(ids)
+        # A character can span several tokens; hold it back until it is complete.
+        if not text.endswith("\ufffd"):
+            print(text[len(printed) :], end="", flush=True)
+            printed = text
+    print(tok.decode(ids)[len(printed) :])
     return 0
 
 
@@ -142,8 +170,12 @@ def main(argv: list[str] | None = None) -> int:
     p_train.add_argument("--lr", type=float, default=3e-3)
     p_train.add_argument("--seed", type=int, default=7)
 
-    p_gen = sub.add_parser("generate", help="continue a prompt with a trained model")
-    p_gen.add_argument("model", nargs="?", default="model.npz")
+    p_down = sub.add_parser("download", help="fetch a pretrained Llama-style model from Hugging Face")
+    p_down.add_argument("repo", help="for example HuggingFaceTB/SmolLM2-135M")
+    p_down.add_argument("--out", help="folder to save to (default: the model's name)")
+
+    p_gen = sub.add_parser("generate", help="continue a prompt with a trained or downloaded model")
+    p_gen.add_argument("model", nargs="?", default="model.npz", help="a .npz file or a model folder")
     p_gen.add_argument("--prompt", required=True)
     p_gen.add_argument("--max-new-tokens", type=int, default=64)
     p_gen.add_argument("--temperature", type=float, default=0.8)
@@ -153,8 +185,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "demo":
         return run_train_demo(steps=args.steps)
+    commands = {"train": run_train, "download": run_download, "generate": run_generate}
     try:
-        return run_train(args) if args.cmd == "train" else run_generate(args)
+        return commands[args.cmd](args)
     except (OSError, ValueError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1

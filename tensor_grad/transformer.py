@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Collection, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -20,8 +21,15 @@ class TransformerConfig:
     d_ff: int = 128
     max_seq_len: int = 128
     rope_theta: float = 10000.0
+    n_kv_heads: int | None = None  # None: one key/value head per query head
+    norm_eps: float = 1e-6
+    tie_embeddings: bool = False  # use the token embedding as the output layer too
 
     def __post_init__(self) -> None:
+        if self.n_kv_heads is None:
+            self.n_kv_heads = self.n_heads
+        if self.n_heads % self.n_kv_heads:
+            raise ValueError("n_heads must be divisible by n_kv_heads")
         if self.d_model % self.n_heads:
             raise ValueError("d_model must be divisible by n_heads")
         if (self.d_model // self.n_heads) % 2:
@@ -32,8 +40,8 @@ def precompute_rope_freqs(
     head_dim: int, max_seq_len: int, theta: float = 10000.0
 ) -> tuple[np.ndarray, np.ndarray]:
     half = head_dim // 2
-    freqs = 1.0 / (theta ** (np.arange(0, half, dtype=np.float32) * 2.0 / head_dim))
-    positions = np.arange(max_seq_len, dtype=np.float32)
+    freqs = 1.0 / (theta ** (np.arange(half) * 2.0 / head_dim))
+    positions = np.arange(max_seq_len)
     angles = np.outer(positions, freqs)  # (max_seq_len, half)
     return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
 
@@ -97,19 +105,23 @@ class KVCache:
         return k, v
 
 
-def _init_weight(rng: np.random.Generator, shape: tuple[int, ...], std: float) -> Tensor:
+def _init_weight(rng: np.random.Generator | None, shape: tuple[int, ...], std: float) -> Tensor:
+    if rng is None:  # the weights are about to be loaded
+        return Tensor(np.zeros(shape, dtype=np.float32), requires_grad=True)
     return Tensor(rng.normal(0.0, std, size=shape).astype(np.float32), requires_grad=True)
 
 
 class CausalSelfAttention:
-    def __init__(self, cfg: TransformerConfig, layer_idx: int, rng: np.random.Generator) -> None:
+    def __init__(self, cfg: TransformerConfig, layer_idx: int, rng: np.random.Generator | None) -> None:
         self.cfg = cfg
         self.layer_idx = layer_idx
         self.head_dim = cfg.d_model // cfg.n_heads
+        self.n_kv_heads = cfg.n_kv_heads or cfg.n_heads
+        kv_dim = self.n_kv_heads * self.head_dim
         std = 1.0 / math.sqrt(cfg.d_model)
         self.wq = _init_weight(rng, (cfg.d_model, cfg.d_model), std)
-        self.wk = _init_weight(rng, (cfg.d_model, cfg.d_model), std)
-        self.wv = _init_weight(rng, (cfg.d_model, cfg.d_model), std)
+        self.wk = _init_weight(rng, (cfg.d_model, kv_dim), std)
+        self.wv = _init_weight(rng, (cfg.d_model, kv_dim), std)
         self.wo = _init_weight(rng, (cfg.d_model, cfg.d_model), std / math.sqrt(2 * cfg.n_layers))
 
     def parameters(self) -> list[Tensor]:
@@ -123,13 +135,13 @@ class CausalSelfAttention:
         kv_cache: KVCache | None = None,
     ) -> Tensor:
         bsz, t, d = x.shape
-        h = self.cfg.n_heads
+        h, kv = self.cfg.n_heads, self.n_kv_heads
         hd = self.head_dim
         offset = kv_cache.layer_seq_len(self.layer_idx) if kv_cache is not None else 0
 
         q = (x @ self.wq).reshape(bsz, t, h, hd).transpose(0, 2, 1, 3)
-        k = (x @ self.wk).reshape(bsz, t, h, hd).transpose(0, 2, 1, 3)
-        v = (x @ self.wv).reshape(bsz, t, h, hd).transpose(0, 2, 1, 3)
+        k = (x @ self.wk).reshape(bsz, t, kv, hd).transpose(0, 2, 1, 3)
+        v = (x @ self.wv).reshape(bsz, t, kv, hd).transpose(0, 2, 1, 3)
 
         q = apply_rope(q, cos, sin, offset=offset)
         k = apply_rope(k, cos, sin, offset=offset)
@@ -140,22 +152,28 @@ class CausalSelfAttention:
             v = Tensor(v_full, requires_grad=False)
 
         total_t = k.shape[2]
-        scores = (q @ k.transpose(0, 1, 3, 2)) * (1.0 / math.sqrt(hd))
+        if kv != h:
+            # Grouped-query attention: h // kv query heads share each key/value head.
+            # The extra axis of size 1 broadcasts over the group.
+            q = q.reshape(bsz, kv, h // kv, t, hd)
+            k = k.reshape(bsz, kv, 1, total_t, hd)
+            v = v.reshape(bsz, kv, 1, total_t, hd)
+        scores = (q @ k.swapaxes(-1, -2)) * (1.0 / math.sqrt(hd))
 
         # Causal mask: position offset+i can attend to 0..=offset+i
         if t > 1 or offset == 0:
             q_pos = np.arange(offset, offset + t)[:, None]
             k_pos = np.arange(total_t)[None, :]
             mask = np.where(k_pos <= q_pos, 0.0, -1e9).astype(np.float32)
-            scores = scores + Tensor(mask[None, None, :, :], requires_grad=False)
+            scores = scores + Tensor(mask)
 
         attn = scores.softmax(axis=-1)
-        ctx = (attn @ v).transpose(0, 2, 1, 3).reshape(bsz, t, d)
+        ctx = (attn @ v).reshape(bsz, h, t, hd).transpose(0, 2, 1, 3).reshape(bsz, t, d)
         return ctx @ self.wo
 
 
 class SwiGLUMLP:
-    def __init__(self, cfg: TransformerConfig, rng: np.random.Generator) -> None:
+    def __init__(self, cfg: TransformerConfig, rng: np.random.Generator | None) -> None:
         std = 1.0 / math.sqrt(cfg.d_model)
         self.w_gate = _init_weight(rng, (cfg.d_model, cfg.d_ff), std)
         self.w_up = _init_weight(rng, (cfg.d_model, cfg.d_ff), std)
@@ -169,7 +187,8 @@ class SwiGLUMLP:
 
 
 class TransformerBlock:
-    def __init__(self, cfg: TransformerConfig, layer_idx: int, rng: np.random.Generator) -> None:
+    def __init__(self, cfg: TransformerConfig, layer_idx: int, rng: np.random.Generator | None) -> None:
+        self.norm_eps = cfg.norm_eps
         self.norm1_w = Tensor(np.ones(cfg.d_model, dtype=np.float32), requires_grad=True)
         self.attn = CausalSelfAttention(cfg, layer_idx, rng)
         self.norm2_w = Tensor(np.ones(cfg.d_model, dtype=np.float32), requires_grad=True)
@@ -185,20 +204,25 @@ class TransformerBlock:
         sin: np.ndarray,
         kv_cache: KVCache | None = None,
     ) -> Tensor:
-        h = x + self.attn.forward(x.rms_norm(self.norm1_w), cos, sin, kv_cache=kv_cache)
-        return h + self.mlp.forward(h.rms_norm(self.norm2_w))
+        h = x + self.attn.forward(x.rms_norm(self.norm1_w, self.norm_eps), cos, sin, kv_cache=kv_cache)
+        return h + self.mlp.forward(h.rms_norm(self.norm2_w, self.norm_eps))
 
 
 class MiniLlama:
     """Decoder-only Llama-style Transformer built purely on tensor-grad."""
 
-    def __init__(self, cfg: TransformerConfig, seed: int = 42) -> None:
+    def __init__(self, cfg: TransformerConfig, seed: int | None = 42) -> None:
+        """Initialises random weights from `seed`, or zeros if `seed` is None."""
         self.cfg = cfg
-        rng = np.random.default_rng(seed)
+        rng = None if seed is None else np.random.default_rng(seed)
         self.tok_emb = _init_weight(rng, (cfg.vocab_size, cfg.d_model), 0.02)
         self.blocks = [TransformerBlock(cfg, i, rng) for i in range(cfg.n_layers)]
         self.final_norm_w = Tensor(np.ones(cfg.d_model, dtype=np.float32), requires_grad=True)
-        self.lm_head = _init_weight(rng, (cfg.d_model, cfg.vocab_size), 1.0 / math.sqrt(cfg.d_model))
+        self.lm_head = (
+            None
+            if cfg.tie_embeddings
+            else _init_weight(rng, (cfg.d_model, cfg.vocab_size), 1.0 / math.sqrt(cfg.d_model))
+        )
         self.cos, self.sin = precompute_rope_freqs(
             cfg.d_model // cfg.n_heads, cfg.max_seq_len, cfg.rope_theta
         )
@@ -207,15 +231,22 @@ class MiniLlama:
         params = [self.tok_emb]
         for b in self.blocks:
             params.extend(b.parameters())
-        params.extend([self.final_norm_w, self.lm_head])
+        params.append(self.final_norm_w)
+        if self.lm_head is not None:
+            params.append(self.lm_head)
         return params
 
     def zero_grad(self) -> None:
         for p in self.parameters():
             p.zero_grad()
 
-    def forward(self, token_ids: np.ndarray, kv_cache: KVCache | None = None) -> Tensor:
-        """Returns (batch, time, vocab) logits for (batch, time) token ids."""
+    def forward(
+        self, token_ids: np.ndarray, kv_cache: KVCache | None = None, last_only: bool = False
+    ) -> Tensor:
+        """Returns (batch, time, vocab) logits for (batch, time) token ids.
+
+        With `last_only`, only the final position is projected onto the vocabulary.
+        """
         past = kv_cache.seq_len if kv_cache is not None else 0
         total = past + token_ids.shape[1]
         if total > self.cfg.max_seq_len:
@@ -225,42 +256,52 @@ class MiniLlama:
         x = embedding(self.tok_emb, token_ids)
         for blk in self.blocks:
             x = blk.forward(x, self.cos, self.sin, kv_cache=kv_cache)
-        return x.rms_norm(self.final_norm_w) @ self.lm_head
+        if last_only:
+            x = x[:, -1:]
+        head = self.lm_head if self.lm_head is not None else self.tok_emb.transpose()
+        return x.rms_norm(self.final_norm_w, self.cfg.norm_eps) @ head
 
-    def generate(
+    def generate(self, prompt_ids: list[int], max_new_tokens: int, **sampling: Any) -> list[int]:
+        """Returns the prompt followed by the ids from `stream`, which documents the options."""
+        return list(prompt_ids) + list(self.stream(prompt_ids, max_new_tokens, **sampling))
+
+    def stream(
         self,
         prompt_ids: list[int],
         max_new_tokens: int,
         temperature: float = 0.0,
         top_k: int | None = None,
         seed: int | None = None,
-    ) -> list[int]:
-        """Returns the prompt followed by up to `max_new_tokens` generated ids.
+        stop_ids: Collection[int] = (),
+    ) -> Iterator[int]:
+        """Yields up to `max_new_tokens` ids that continue the prompt, as they are generated.
 
         `temperature=0` picks the most likely token; higher values sample, optionally
-        from only the `top_k` most likely. Generation stops early at `max_seq_len`.
+        from only the `top_k` most likely. Stops early at `max_seq_len`, or before
+        yielding an id in `stop_ids`.
         """
         if not prompt_ids:
             raise ValueError("prompt_ids must not be empty")
+        if len(prompt_ids) > self.cfg.max_seq_len:
+            raise ValueError("prompt is longer than max_seq_len")
         if temperature < 0:
             raise ValueError("temperature must be >= 0")
         if top_k is not None and top_k < 1:
             raise ValueError("top_k must be >= 1")
         rng = np.random.default_rng(seed)
-        out = list(prompt_ids)
-        step_input = out
-        with no_grad():
-            cache = KVCache(self.cfg.n_layers)
-            for _ in range(max_new_tokens):
-                if cache.seq_len + len(step_input) > self.cfg.max_seq_len:
-                    if cache.seq_len == 0:
-                        raise ValueError("prompt is longer than max_seq_len")
-                    break
-                logits = self.forward(np.array([step_input], dtype=np.int64), kv_cache=cache)
-                next_tok = _sample(logits.data[0, -1], temperature, top_k, rng)
-                out.append(next_tok)
-                step_input = [next_tok]
-        return out
+        cache = KVCache(self.cfg.n_layers)
+        step_input = list(prompt_ids)
+        for _ in range(max_new_tokens):
+            if cache.seq_len + len(step_input) > self.cfg.max_seq_len:
+                return
+            # Not held across `yield`, which would switch gradients off for the caller.
+            with no_grad():
+                logits = self.forward(np.array([step_input]), kv_cache=cache, last_only=True)
+            next_tok = _sample(logits.data[0, -1], temperature, top_k, rng)
+            if next_tok in stop_ids:
+                return
+            yield next_tok
+            step_input = [next_tok]
 
     def save(self, path: str | Path) -> None:
         """Writes the config and weights to a `.npz` file."""
@@ -272,7 +313,7 @@ class MiniLlama:
     @classmethod
     def load(cls, path: str | Path) -> MiniLlama:
         with np.load(path, allow_pickle=False) as data:
-            model = cls(TransformerConfig(**json.loads(str(data["config"]))))
+            model = cls(TransformerConfig(**json.loads(str(data["config"]))), seed=None)
             for i, p in enumerate(model.parameters()):
                 weights = data[f"p{i}"]
                 if weights.shape != p.shape:
