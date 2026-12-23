@@ -42,6 +42,12 @@ def _unbroadcast(grad: np.ndarray, target_shape: tuple[int, ...]) -> np.ndarray:
     return np.asarray(grad, dtype=np.float32)
 
 
+def _zeros(shape: tuple[int, ...]) -> np.ndarray:
+    # Unlike zeros_like, np.zeros takes no physical memory until it is written to,
+    # so a large model that is only used for inference does not pay for its gradients.
+    return np.zeros(shape, dtype=np.float32)
+
+
 def _sigmoid(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(x, -40.0, 40.0)))
 
@@ -56,7 +62,7 @@ class Tensor:
     def __init__(self, data: np.ndarray | list | float, requires_grad: bool = False) -> None:
         self.data: np.ndarray = np.asarray(data, dtype=np.float32)
         self.requires_grad: bool = bool(requires_grad)
-        self.grad: np.ndarray | None = np.zeros_like(self.data) if self.requires_grad else None
+        self.grad: np.ndarray | None = _zeros(self.shape) if self.requires_grad else None
         self._parents: tuple[Tensor, ...] = ()
         self._backward: BackwardFn | None = None
         self._op: str = ""
@@ -69,7 +75,7 @@ class Tensor:
         out._op = op
         if _GRAD_ENABLED and any(p.requires_grad for p in parents):
             out.requires_grad = True
-            out.grad = np.zeros_like(out.data)
+            out.grad = _zeros(out.shape)
             out._parents = parents
             out._backward = backward
         return out
@@ -91,7 +97,7 @@ class Tensor:
 
     def zero_grad(self) -> None:
         if self.requires_grad:
-            self.grad = np.zeros_like(self.data)
+            self.grad = _zeros(self.shape)
 
     def _accumulate_grad(self, g: np.ndarray) -> None:
         reduced = _unbroadcast(g, self.data.shape)
@@ -128,7 +134,7 @@ class Tensor:
         # Intermediate gradients belong to one backward pass only.
         for node in order:
             if node._backward is not None:
-                node.grad = np.zeros_like(node.data)
+                node.grad = _zeros(node.shape)
         self._accumulate_grad(seed)
 
         for node in reversed(order):
@@ -226,6 +232,11 @@ class Tensor:
             lambda g: (np.transpose(g, inverse),),
             "transpose",
         )
+
+    def swapaxes(self, a: int, b: int) -> Tensor:
+        axes = list(range(self.ndim))
+        axes[a], axes[b] = axes[b], axes[a]
+        return self.transpose(*axes)
 
     def __getitem__(self, key: Any) -> Tensor:
         def backward(g: np.ndarray) -> tuple[np.ndarray]:

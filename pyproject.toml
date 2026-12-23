@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tensor-grad"
-version = "0.2.0"
+version = "0.3.0"
 description = "Autograd engine, BPE tokenizer and Llama-style Transformer in plain NumPy, with gradients tested against PyTorch."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,7 +13,7 @@ keywords = ["autograd", "transformer", "llama", "numpy", "bpe", "deep-learning",
 dependencies = ["numpy>=1.26"]
 
 [project.optional-dependencies]
-dev = ["pytest", "torch", "ruff", "mypy"]
+dev = ["pytest", "torch", "transformers", "ruff", "mypy"]
 
 [project.scripts]
 tensor-grad = "tensor_grad.cli:main"
